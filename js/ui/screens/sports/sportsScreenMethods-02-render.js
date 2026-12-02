@@ -19,6 +19,7 @@ import * as internals from "./sportsScreen.js";
 // Styles are inlined because the screen ships without a dedicated stylesheet.
 
 import { buildDayWindow, DAY_WINDOW_RADIUS, formatKickoffDayLabel } from "../../../core/sports/espnScores.js";
+import { describeMagisFailure, isStaleConfigFailure } from "../../../core/magis/magisStaleConfig.js";
 
 // Fixed geometry of a match card: 86dp = 129px tall + 8dp = 12px gap. The
 // constant is the layout contract — the card never grows with its content
@@ -560,12 +561,26 @@ export function createSportsScreenMethods02() {
     `;
   }
 
+  // The notice area also carries a resolve failure's detail, so the same
+  // readable stale-config copy is applied here: a retired host never surfaces as
+  // a generic connection error, and the raw measured answer never reaches the TV.
+  // Any prefix the caller already wrote ("No hay señal para este partido") is
+  // kept; only the failure text is replaced.
+  function noticedText(text) {
+    const raw = String(text || "");
+    if (!isStaleConfigFailure(raw)) return raw;
+    const marker = raw.indexOf("Magis portal error");
+    const prefix = marker > 0 ? raw.slice(0, marker).replace(/[:\s]+$/, "") : "";
+    const readable = describeMagisFailure(raw);
+    return prefix ? `${prefix}: ${readable}` : readable;
+  }
+
   function renderList() {
     if (this.loading) {
       return `<div class="sports-state">${escapeHtml(internals.SPORTS_LOADING_TEXT)}</div>`;
     }
     if (this.error) {
-      return `<div class="sports-state is-error">${escapeHtml(`${internals.SPORTS_LOAD_ERROR_TEXT}: ${this.error}`)}</div>`;
+      return `<div class="sports-state is-error">${escapeHtml(`${internals.SPORTS_LOAD_ERROR_TEXT}: ${describeMagisFailure(this.error)}`)}</div>`;
     }
     const rows = buildMatchRows(this.sections, this.finishedExpanded);
     const hasMatches = rows.some((row) => row.type === "match");
@@ -599,7 +614,7 @@ export function createSportsScreenMethods02() {
             <div class="sports-glow"></div>
             ${renderHeader.call(this)}
             <div class="sports-list">${renderList.call(this)}</div>
-            ${this.notice ? `<div class="sports-notice" role="status">${escapeHtml(this.notice)}</div>` : ""}
+            ${this.notice ? `<div class="sports-notice" role="status">${escapeHtml(noticedText(this.notice))}</div>` : ""}
             ${this.sourcePicker ? renderSourcePicker.call(this, this.sourcePicker) : ""}
           </div>
         `;

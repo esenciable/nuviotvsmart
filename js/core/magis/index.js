@@ -11,6 +11,20 @@ import { createMagisLive } from "./magisLive.js";
 export { MAGIS_LIVE_COLUMN_CODE, createMagisLive } from "./magisLive.js";
 
 export {
+  MAGIS_STALE_CONFIG_CODE,
+  MAGIS_STALE_CONFIG_ERROR_TEXT,
+  MAGIS_STALE_CONFIG_GUARDED_USER_TEXT,
+  MAGIS_STALE_CONFIG_USER_TEXT,
+  MAGIS_STALE_CONFIG_WINDOW_MS,
+  MagisStaleConfigError,
+  createStaleConfigGuard,
+  describeMagisFailure,
+  isStaleConfigFailure,
+  magisConfigFingerprint,
+  readStaleConfigFailure
+} from "./magisStaleConfig.js";
+
+export {
   MAGIS_CRYPTO_ACCEPTANCE_PLAINTEXT,
   MAGIS_CRYPTO_ACCEPTANCE_VECTOR,
   createMagisCrypto
@@ -83,7 +97,8 @@ export async function createMagisVodClient({
   fetchImpl,
   mediaTransport,
   persistence,
-  random
+  random,
+  staleGuard
 } = {}) {
   const resolvedConfig = config || (configLoader ? await configLoader() : await loadMagisConfig());
   const resolvedProxyUrl = proxyUrl !== undefined ? proxyUrl : readMagisProxyUrl();
@@ -95,7 +110,8 @@ export async function createMagisVodClient({
   const portal = createMagisPortal({
     config: resolvedConfig,
     transport: resolvedTransport,
-    crypto: magisCrypto
+    crypto: magisCrypto,
+    ...(staleGuard ? { staleGuard } : {})
   });
   const session = createMagisSession({
     portal,
@@ -126,6 +142,9 @@ export async function createMagisVodClient({
     live,
     proxyUrl: resolvedProxyUrl,
     resolveStream: vod.resolveStream,
+    // The recovery window lives at the app-client level: a client rebuilt after
+    // a stale-config failure keeps sharing it (see magisStaleConfig.js).
+    staleGuard: portal.staleGuard,
     // Re-authenticate in place after aaa100027/aaa100028 without minting a new
     // device: callers retry the failed operation once after this resolves.
     refreshSession: () => session.refresh()

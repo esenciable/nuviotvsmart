@@ -10,6 +10,11 @@ import {
 } from "../../core/magis/magisLive.js";
 import { createMagisVodClient } from "../../core/magis/index.js";
 import {
+  createStaleConfigGuard,
+  describeMagisFailure,
+  isStaleConfigFailure
+} from "../../core/magis/index.js";
+import {
   PREMIUMTV_CHANNEL_ID_PREFIX,
   PREMIUMTV_DEFAULT_LIST_URL,
   createPremiumTvSource
@@ -63,7 +68,9 @@ export function createLiveRepository({
   now = () => Date.now(),
   categoriesTtlMs = MAGIS_LIVE_CATEGORIES_TTL_MS,
   channelTtlMs = MAGIS_LIVE_CHANNEL_TTL_MS,
-  maxCachedCategories = MAX_CACHED_CATEGORY_CHANNEL_LISTS
+  maxCachedCategories = MAX_CACHED_CATEGORY_CHANNEL_LISTS,
+  createClient = null,
+  staleGuard = createStaleConfigGuard({ now })
 } = {}) {
   let clientPromise = null;
   let categoriesCache = null; // { value, expiresAt } (Magis side)
@@ -86,12 +93,17 @@ export function createLiveRepository({
   // resolveLive because a re-authentication needs the client, not just its live
   // surface: returning client.live here silently turned refreshSession into a
   // no-op and the retry re-sent the expired token.
+  const buildClient = () =>
+    typeof createClient === "function"
+      ? createClient({ persistence: magisSessionPersistence, staleGuard })
+      : createMagisVodClient({ persistence: magisSessionPersistence, staleGuard });
+
   const resolveClient = async () => {
     if (live && typeof live.listCategories === "function") {
       return null; // injected fake: there is no session to refresh
     }
     if (!clientPromise) {
-      clientPromise = createMagisVodClient({ persistence: magisSessionPersistence });
+      clientPromise = buildClient();
       clientPromise.catch(() => {
         clientPromise = null; // allow a retry on the next resolution attempt
       });
@@ -110,7 +122,9 @@ export function createLiveRepository({
   const errorResult = (detail, { aborted = false } = {}) => ({
     status: "error",
     ...(aborted ? { aborted: true } : {}),
-    detail: String(detail || "unknown failure")
+    // `detail` is what the screens paint: a retired host is turned into the
+    // readable stale-config copy here (see describeMagisFailure).
+    detail: describeMagisFailure(detail)
   });
 
   function mapChannel(row = {}, { group = null, groupName = null } = {}) {
@@ -150,19 +164,39 @@ export function createLiveRepository({
   // The portal expires tokens (aaa100027) and the app keeps the session across
   // restarts, so a stale token is normal. Re-authenticate with the stored device
   // identity and retry once instead of surfacing the portal error to the UI.
+  //
+  // A retired host (`portal200001`) owns the OTHER recovery: drop the built
+  // client (its config is fetched again on the next resolution) and the
+  // persisted session (a retired host does not know the old sn), then retry
+  // ONCE against the rebuilt client. The stale-config guard limits that whole
+  // sequence to one run per window for the app client: a failure that arrives
+  // with `guarded` set never rebuilds anything and fails immediately.
   const AUTH_ERROR_CODES = /^aaa1/;
 
+  async function recoverStaleConfig() {
+    clientPromise = null;
+    magisSessionPersistence.clear();
+  }
+
   async function withSessionRetry(operation) {
+    const attempt = async () => operation(await resolveLive());
     try {
-      return await operation();
+      return await attempt();
     } catch (error) {
+      if (isStaleConfigFailure(error)) {
+        if (error?.guarded) {
+          throw error; // the window is open: no second recovery, no portal call
+        }
+        await recoverStaleConfig();
+        return await attempt();
+      }
       const code = String(error?.returnCode || "");
       if (!AUTH_ERROR_CODES.test(code)) {
         throw error;
       }
       const client = await resolveClient();
       await client?.refreshSession?.();
-      return await operation();
+      return await attempt();
     }
   }
 
@@ -172,11 +206,12 @@ export function createLiveRepository({
     if (categoriesCache && categoriesCache.expiresAt > now()) {
       return { ok: true, value: categoriesCache.value };
     }
-    const liveClient = await resolveLive();
     if (signal?.aborted) {
       return { ok: false, detail: "liveRepository: aborted", aborted: true };
     }
-    const categories = await withSessionRetry(() => liveClient.listCategories({ signal }));
+    const categories = await withSessionRetry((liveClient) =>
+      liveClient.listCategories({ signal })
+    );
     const value = Array.isArray(categories) ? categories : [];
     categoriesCache = { value, expiresAt: now() + categoriesTtlMs };
     return { ok: true, value };
@@ -198,7 +233,7 @@ export function createLiveRepository({
     const toFailure = (outcome) =>
       outcome.status === "fulfilled"
         ? outcome.value
-        : { ok: false, detail: outcome.reason?.message || String(outcome.reason) };
+        : { ok: false, detail: describeMagisFailure(outcome.reason) };
     const magis = toFailure(magisOutcome);
     const premium = toFailure(premiumOutcome);
 
@@ -234,7 +269,7 @@ export function createLiveRepository({
         return { status: "success", data: Array.isArray(channels) ? channels : [] };
       } catch (error) {
         console.warn("liveRepository: premiumtv listChannels failed", error);
-        return errorResult(error?.message || error, { aborted: Boolean(signal?.aborted) });
+        return errorResult(error, { aborted: Boolean(signal?.aborted) });
       }
     }
     try {
@@ -245,11 +280,12 @@ export function createLiveRepository({
       if (cached && cached.expiresAt > now()) {
         return { status: "success", data: cached.value };
       }
-      const liveClient = await resolveLive();
       if (signal?.aborted) return errorResult("liveRepository: aborted", { aborted: true });
       // The client pages internally (100 per page, up to 5 pages, stopping at a
       // short page) and caches individual pages for its own 60 s TTL.
-      const channels = await withSessionRetry(() => liveClient.listChannels({ columnId, signal }));
+      const channels = await withSessionRetry((client) =>
+        client.listChannels({ columnId, signal })
+      );
       const category = categoryForColumnId(key);
       const value = (Array.isArray(channels) ? channels : [])
         .map((row) =>
@@ -262,7 +298,7 @@ export function createLiveRepository({
       return { status: "success", data: value };
     } catch (error) {
       console.warn("liveRepository: listChannels failed", error);
-      return errorResult(error?.message || error, { aborted: Boolean(signal?.aborted) });
+      return errorResult(error, { aborted: Boolean(signal?.aborted) });
     }
   }
 
@@ -293,7 +329,7 @@ export function createLiveRepository({
         };
       } catch (error) {
         console.warn("liveRepository: premiumtv resolveChannel failed", error);
-        return errorResult(error?.message || error, { aborted: Boolean(signal?.aborted) });
+        return errorResult(error, { aborted: Boolean(signal?.aborted) });
       }
     }
     try {
@@ -301,10 +337,9 @@ export function createLiveRepository({
       if (!channelCode) {
         return errorResult("liveRepository: channel id is required");
       }
-      const liveClient = await resolveLive();
       if (signal?.aborted) return errorResult("liveRepository: aborted", { aborted: true });
-      const resolved = await withSessionRetry(() =>
-        liveClient.resolveChannel({ channelCode, signal })
+      const resolved = await withSessionRetry((client) =>
+        client.resolveChannel({ channelCode, signal })
       );
       if (!resolved?.url) {
         return errorResult("liveRepository: resolution returned no stream URL");
@@ -314,7 +349,7 @@ export function createLiveRepository({
       return { status: "success", data: { url: String(resolved.url), headers } };
     } catch (error) {
       console.warn("liveRepository: resolveChannel failed", error);
-      return errorResult(error?.message || error, { aborted: Boolean(signal?.aborted) });
+      return errorResult(error, { aborted: Boolean(signal?.aborted) });
     }
   }
 

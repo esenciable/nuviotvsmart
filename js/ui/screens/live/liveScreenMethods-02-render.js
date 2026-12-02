@@ -1,5 +1,6 @@
 /* eslint-disable no-unused-vars */
 import * as internals from "./liveScreen.js";
+import { describeMagisFailure } from "../../../core/magis/magisStaleConfig.js";
 
 // Rendering for the Live TV screen, following the REAL Android TV reference
 // (nuvio-plus-sports beta.8.4): a HERO panel on top (channel identity + a 16:9
@@ -1441,7 +1442,7 @@ export function createLiveScreenMethods02() {
         }
         if (this.categoriesError) {
           return `<div class="live-channel-list"><div class="live-panel-error">${escapeHtml(
-            `${t("live_categories_error", {}, "Could not load Live TV")}: ${this.categoriesError}`
+            `${t("live_categories_error", {}, "Could not load Live TV")}: ${describeMagisFailure(this.categoriesError)}`
           )}</div></div>`;
         }
         if (this.searchActive && String(this.searchQuery || "").trim()) {
@@ -1460,7 +1461,7 @@ export function createLiveScreenMethods02() {
         }
         if (this.channelsError) {
           return `<div class="live-channel-list"><div class="live-panel-error">${escapeHtml(
-            `${t("live_channels_error", {}, "Could not load the channels")}: ${this.channelsError}`
+            `${t("live_channels_error", {}, "Could not load the channels")}: ${describeMagisFailure(this.channelsError)}`
           )}</div></div>`;
         }
         const rows = this.visibleChannels();
